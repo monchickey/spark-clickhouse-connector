@@ -104,6 +104,7 @@ case class ClickHouseTable(
       BATCH_READ,
       BATCH_WRITE,
       TRUNCATE,
+      OVERWRITE_BY_FILTER,
       ACCEPT_ANY_SCHEMA // TODO check schema and handle extra columns before writing
     ).asJava
 
@@ -174,6 +175,8 @@ case class ClickHouseTable(
       sortingKey = sortingKey,
       writeOptions = new WriteOptions(info.options.asCaseSensitiveMap())
     )
+
+    writeJob.validateDistributedTableSharding()
 
     new ClickHouseWriteBuilder(writeJob)
   }
