@@ -11,6 +11,12 @@
  * See the License for the specific language governing permissions and
  * limitations under the License.
  */
+pluginManagement {
+    repositories {
+        maven { url = 'https://maven.aliyun.com/repository/gradle-plugin' }
+        // maven { url = 'https://repo1.maven.org/maven2' }
+    }
+}
 
 rootProject.name = 'spark-clickhouse-connector'
 

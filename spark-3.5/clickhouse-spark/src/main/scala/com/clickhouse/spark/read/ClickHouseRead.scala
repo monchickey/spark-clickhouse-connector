@@ -21,7 +21,14 @@ import com.clickhouse.spark.spec.{DistributedEngineSpec, NoPartitionSpec, TableE
 import com.clickhouse.spark.{BlocksReadMetric, BytesReadMetric, ClickHouseHelper, Logging, SQLHelper, Utils}
 import org.apache.spark.sql.catalyst.InternalRow
 import org.apache.spark.sql.clickhouse.ClickHouseSQLConf._
-import org.apache.spark.sql.connector.expressions.{Expressions, NamedReference, Transform}
+import org.apache.spark.sql.connector.expressions.{
+  Expressions,
+  NamedReference,
+  NullOrdering,
+  SortDirection,
+  SortOrder,
+  Transform
+}
 import org.apache.spark.sql.connector.expressions.aggregate.Aggregation
 import org.apache.spark.sql.connector.metric.CustomMetric
 import org.apache.spark.sql.connector.read._
@@ -43,6 +50,7 @@ class ClickHouseScanBuilder(
     with SupportsPushDownLimit
     with SupportsPushDownFilters
     with SupportsPushDownAggregates
+    with SupportsPushDownTopN
     with SupportsPushDownRequiredColumns
     with ClickHouseHelper
     with SQLHelper
@@ -63,6 +71,40 @@ class ClickHouseScanBuilder(
   override def pushLimit(limit: Int): Boolean = {
     this._limit = Some(limit)
     true
+  }
+
+  private var _orderByClause: Option[String] = None
+
+  override def pushTopN(ordering: Array[SortOrder], limit: Int): Boolean = {
+    if (limit <= 0 || ordering.isEmpty) return false
+    if (scanJob.tableEngineSpec.isInstanceOf[DistributedEngineSpec] && scanJob.readOptions.convertDistributedToLocal) {
+      // Avoid incorrect global ordering when reading local tables shard by shard.
+      return false
+    }
+    val compiled = ordering.flatMap(compileSortOrder)
+    if (compiled.length != ordering.length) return false
+    _orderByClause = Some(s"ORDER BY ${compiled.mkString(", ")}")
+    _limit = Some(limit)
+    true
+  }
+
+  // Without a global order, LIMIT is applied per partition; keep Spark-side limit.
+  override def isPartiallyPushed: Boolean = _limit.isDefined && _orderByClause.isEmpty
+
+  private def compileSortOrder(order: SortOrder): Option[String] = order.expression match {
+    case ref: NamedReference if ref.fieldNames.length == 1 =>
+      val direction = order.direction match {
+        case SortDirection.ASCENDING => "ASC"
+        case SortDirection.DESCENDING => "DESC"
+        case _ => return None
+      }
+      val nullOrdering = order.nullOrdering match {
+        case NullOrdering.NULLS_FIRST => " NULLS FIRST"
+        case NullOrdering.NULLS_LAST => " NULLS LAST"
+        case _ => return None
+      }
+      Some(s"${quoted(ref.fieldNames.head)} $direction$nullOrdering")
+    case _ => None
   }
 
   private var _pushedFilters = Array.empty[Filter]
@@ -123,6 +165,7 @@ class ClickHouseScanBuilder(
     readSchema = _readSchema,
     filtersExpr = compileFilters(AlwaysTrue :: pushedFilters.toList),
     groupByClause = _groupByClause,
+    orderByClause = _orderByClause,
     limit = _limit
   ))
 }
@@ -141,44 +184,55 @@ class ClickHouseBatchScan(scanJob: ScanJobDescription) extends Scan with Batch
   val database: String = scanJob.database
   val table: String = scanJob.table
 
-  lazy val inputPartitions: Array[ClickHouseInputPartition] = scanJob.tableEngineSpec match {
-    case DistributedEngineSpec(_, _, local_db, local_table, _, _) if scanJob.readOptions.convertDistributedToLocal =>
-      scanJob.cluster.get.shards.flatMap { shardSpec =>
-        Utils.tryWithResource(NodeClient(shardSpec.nodes.head)) { implicit nodeClient: NodeClient =>
-          queryPartitionSpec(local_db, local_table).map { partitionSpec =>
-            ClickHouseInputPartition(
-              scanJob.localTableSpec.get,
-              partitionSpec,
-              scanJob.readOptions.splitByPartitionId,
-              shardSpec // TODO pickup preferred
-            )
-          }
-        }
-      }
-    case _: DistributedEngineSpec if scanJob.readOptions.useClusterNodesForDistributed =>
-      throw CHClientException(
-        s"${READ_DISTRIBUTED_USE_CLUSTER_NODES.key} is not supported yet."
-      )
-    case _: DistributedEngineSpec =>
-      // we can not collect all partitions from single node, thus should treat table as no partitioned table
+  lazy val inputPartitions: Array[ClickHouseInputPartition] =
+    if (scanJob.orderByClause.isDefined) {
       Array(ClickHouseInputPartition(
         scanJob.tableSpec,
         NoPartitionSpec,
         scanJob.readOptions.splitByPartitionId,
         scanJob.node
       ))
-    case _: TableEngineSpec =>
-      Utils.tryWithResource(NodeClient(scanJob.node)) { implicit nodeClient: NodeClient =>
-        queryPartitionSpec(database, table).map { partitionSpec =>
-          ClickHouseInputPartition(
-            scanJob.tableSpec,
-            partitionSpec,
-            scanJob.readOptions.splitByPartitionId,
-            scanJob.node // TODO pickup preferred
+    } else {
+      scanJob.tableEngineSpec match {
+        case DistributedEngineSpec(_, _, local_db, local_table, _, _)
+            if scanJob.readOptions.convertDistributedToLocal =>
+          scanJob.cluster.get.shards.flatMap { shardSpec =>
+            Utils.tryWithResource(NodeClient(shardSpec.nodes.head)) { implicit nodeClient: NodeClient =>
+              queryPartitionSpec(local_db, local_table).map { partitionSpec =>
+                ClickHouseInputPartition(
+                  scanJob.localTableSpec.get,
+                  partitionSpec,
+                  scanJob.readOptions.splitByPartitionId,
+                  shardSpec // TODO pickup preferred
+                )
+              }
+            }
+          }
+        case _: DistributedEngineSpec if scanJob.readOptions.useClusterNodesForDistributed =>
+          throw CHClientException(
+            s"${READ_DISTRIBUTED_USE_CLUSTER_NODES.key} is not supported yet."
           )
-        }
-      }.toArray
-  }
+        case _: DistributedEngineSpec =>
+          // we can not collect all partitions from single node, thus should treat table as no partitioned table
+          Array(ClickHouseInputPartition(
+            scanJob.tableSpec,
+            NoPartitionSpec,
+            scanJob.readOptions.splitByPartitionId,
+            scanJob.node
+          ))
+        case _: TableEngineSpec =>
+          Utils.tryWithResource(NodeClient(scanJob.node)) { implicit nodeClient: NodeClient =>
+            queryPartitionSpec(database, table).map { partitionSpec =>
+              ClickHouseInputPartition(
+                scanJob.tableSpec,
+                partitionSpec,
+                scanJob.readOptions.splitByPartitionId,
+                scanJob.node // TODO pickup preferred
+              )
+            }
+          }.toArray
+      }
+    }
 
   override def toBatch: Batch = this
 
